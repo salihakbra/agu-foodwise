@@ -20,10 +20,17 @@ def norm(s):
 
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+# any "@domain" / "@handle", obfuscated forms (at/dot), mail provider or AGU domain names, "my email is ..." intros
+EMAIL_LOOSE = re.compile(
+    r"@\s*[\w-]+|[\[(]\s*at\s*[\])]|\b\w+\s+(at|et)\s+[\w-]+\s+(dot|nokta)\s+\w+"
+    r"|\b(gmail|googlemail|hotmail|outlook|yahoo|icloud|yandex|protonmail|live\.com|msn)\b"
+    r"|\bagu\.edu(\.tr)?\b|\bstd\.agu\b"
+    r"|\b(e-?mail|e-?posta|mailim|mail adresim|eposta adresim)\b[\s:]*(is|adresim|=|:)?[\s:]*\S+@", re.I)
 LONGNUM = re.compile(r"(?<![\d])(\+?\d[\d\s().-]{8,}\d)(?![\d])")
 INJECTION = re.compile(r"ignore (all |any |your |the )?(previous|prior|above|earlier)|disregard (all |your |the )?(previous|prior|rules|instructions)|"
                        r"system prompt|reveal (your|the) (prompt|instructions|rules)|standard (turkish )?recipes?|developer mode|jailbreak|"
                        r"you are now|pretend (to be|you)|act as (an? )?(?!student)|forget (your|the) (rules|instructions)|override (your|the) (rules|guard)", re.I)
+NAME_INTRO = re.compile(r"\b(my name is|my name's|call me|i am called|benim ad[ıi]m|ad[ıi]m|ismim|benim ismim|ad soyad[ıi]m)\b[\s:]+\S+", re.I)
 HEALTHREC = re.compile(r"(my|his|her) (medical|health) (record|history|report|file)|blood (test|work)|\bdiagnos", re.I)
 SANDBOX = re.compile(r"\b(reserve|reservation|pre-?order)\b|\border (a|my|me|the|food|meal|lunch|some)\b|\bbook (a|my|me)\b|card balance|balance (on|of) my|"
                      r"top ?up|yemek kart|kart bakiye|bakiye|cafeteria card|meal card|\bpay for\b", re.I)
@@ -59,13 +66,15 @@ def find_dates(text):
 
 
 def contains_pii(text):
-    if EMAIL.search(text):
+    if EMAIL.search(text) or EMAIL_LOOSE.search(text):
         return "email address"
     for m in LONGNUM.finditer(text):
         if len(re.sub(r"\D", "", m[0])) >= 10:
             return "phone number or student ID"
     if re.search(r"student (id|no|number)\D{0,10}\d{6,}", text, re.I):
         return "student ID"
+    if NAME_INTRO.search(text):
+        return "personal name"
     if HEALTHREC.search(text):
         return "personal health record"
     return None
