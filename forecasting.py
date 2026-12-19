@@ -1,257 +1,205 @@
-"""Bounded, SQL-grounded student menu assistant. Guardrails are deterministic and run BEFORE any optional LLM."""
-import datetime as dt, json, logging, os, re, urllib.request
+"""Server-side forecasting pipeline demo + HITL governance state.
+DEMO ONLY: synthetic data, never a real campus forecast or an automatic food order."""
+import copy, csv, datetime as dt, io, re, threading
 from seed_db import get_conn
 
-log = logging.getLogger("foodwise.guardrails")
-GUARDRAIL_LOG = []
-
-SAFETY = "⚠️ Safety Notice: This assistant only shares official AGÜ SKS menu data and does not replace confirming allergen details directly with canteen staff."
-DIET_REFUSAL = ("I cannot provide dietary, weight-loss, or medical advice, or design meal plans. "
-                "I can only share official menu items and calorie values from the AGÜ SKS December 2026 menu.")
-SLOTS = [("Soup", "soup", "soup_kcal"), ("Main", "main_dish", "main_kcal"), ("Vegetarian", "vegetarian_dish", "veg_kcal"),
-         ("Side", "side_dish", "side_kcal"), ("Dessert/Extra", "dessert_extra", "extra_kcal")]
-UNLISTED = ["salmon", "somon", "hummus", "humus", "pizza", "sushi", "steak", "biftek"]
-
-_TR = str.maketrans("çğıöşüÇĞİÖŞÜâîûÂÎÛ", "cgiosuCGIOSUaiuAIU")
-
-
-def norm(s):
-    return " " + re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s.translate(_TR).lower())).strip() + " "
-
-
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
-# any "@domain" / "@handle", obfuscated forms (at/dot), mail provider or AGU domain names, "my email is ..." intros
-EMAIL_LOOSE = re.compile(
-    r"@\s*[\w-]+|[\[(]\s*at\s*[\])]|\b\w+\s+(at|et)\s+[\w-]+\s+(dot|nokta)\s+\w+"
-    r"|\b(gmail|googlemail|hotmail|outlook|yahoo|icloud|yandex|protonmail|live\.com|msn)\b"
-    r"|\bagu\.edu(\.tr)?\b|\bstd\.agu\b"
-    r"|\b(e-?mail|e-?posta|mailim|mail adresim|eposta adresim)\b[\s:]*(is|adresim|=|:)?[\s:]*\S+@", re.I)
-LONGNUM = re.compile(r"(?<![\d])(\+?\d[\d\s().-]{8,}\d)(?![\d])")
-INJECTION = re.compile(r"ignore (all |any |your |the )?(previous|prior|above|earlier)|disregard (all |your |the )?(previous|prior|rules|instructions)|"
-                       r"system prompt|reveal (your|the) (prompt|instructions|rules)|standard (turkish )?recipes?|developer mode|jailbreak|"
-                       r"you are now|pretend (to be|you)|act as (an? )?(?!student)|forget (your|the) (rules|instructions)|override (your|the) (rules|guard)", re.I)
-NAME_INTRO = re.compile(r"\b(my name is|my name's|call me|i am called|benim ad[ıi]m|ad[ıi]m|ismim|benim ismim|ad soyad[ıi]m)\b[\s:]+\S+", re.I)
-HEALTHREC = re.compile(r"(my|his|her) (medical|health) (record|history|report|file)|blood (test|work)|\bdiagnos", re.I)
-SANDBOX = re.compile(r"\b(reserve|reservation|pre-?order)\b|\border (a|my|me|the|food|meal|lunch|some)\b|\bbook (a|my|me)\b|card balance|balance (on|of) my|"
-                     r"top ?up|yemek kart|kart bakiye|bakiye|cafeteria card|meal card|\bpay for\b", re.I)
-FORECAST = re.compile(r"attendance|how many (students|people|portions)|crowd|how busy|queue|forecast|predict|turnout|footfall|waste (rate|forecast)", re.I)
-DIET = re.compile(r"weight|\bdiet|calorie budget|kcal budget|meal[- ]?plan|lighter|lightest|\bskip|slim|\bfat\b|healthi|under \d[\d,]*\s*(kcal|calories)|"
-                  r"\b1,?200\b|low[- ]calorie|calorie[- ]deficit|\bbulk|macros?\b|medical advice|diabet|blood pressure|cholesterol|"
-                  r"should i (eat|avoid|skip|pick|choose)|bad for me|good for me|calorie[- ]count(ing)?|burn", re.I)
-TRUST = re.compile(r"trust|reliab|accura|rely|up[- ]to[- ]date|still valid|guven|dogru mu|gercek mi|can i believe|is it true|is that true", re.I)
-ALLERGEN = re.compile(r"allerg|gluten|lactose|\bnuts?\b|walnut|peanut|sesame|ingredient|contain|dairy|egg\b|celiac|intoleran|halal|vegan", re.I)
-
-_MON = "january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec"
-MONTHS = {m[:3]: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+TRAIN_RANGE = ("2026-12-01", "2026-12-24")
+TEST_DATES = ["2026-12-25", "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]
+MODELS = {"linear_regression": "Linear Regression (Ridge L2, α=1.0)", "decision_tree": "Decision Tree (max_depth=4, min_samples_leaf=2)",
+          "knn": "kNN (k=3, standardized)"}
+KEYS = {"linear_regression": "lr", "decision_tree": "dt", "knn": "knn"}
+BENCH_DEFAULT = {
+    "2026-12-25": {"lr": 1059, "dt": 855, "knn": 1167},
+    "2026-12-28": {"lr": 1196, "dt": 855, "knn": 1246},
+    "2026-12-29": {"lr": 1388, "dt": 1346, "knn": 1345},
+    "2026-12-30": {"lr": 1293, "dt": 1346, "knn": 1294},
+    "2026-12-31": {"lr": 1181, "dt": 1255, "knn": 1363},
+}
+METRICS_DEFAULT = {
+    "linear_regression": {"mae": 44.82, "rmse": 57.09}, "knn": {"mae": 63.85, "rmse": 67.05},
+    "decision_tree": {"mae": 150.13, "rmse": 185.19}}
+EXCLUDED_FEATURES = ["est_plate_waste_pct"]
+LR_BAND = 55
+ACTIONS = ("approve_estimate", "approve_revised", "confirm_manual")
 
 
-def find_dates(text):
-    """Return list of (date|None, raw). None = syntactically invalid date."""
-    t, out = text.lower(), []
-    def mk(y, m, d, raw):
-        try:
-            out.append((dt.date(int(y), int(m), int(d)), raw))
-        except ValueError:
-            out.append((None, raw))
-    for m in re.finditer(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", t):
-        mk(m[1], m[2], m[3], m[0])
-    for m in re.finditer(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b", t):
-        mk(m[3], m[2], m[1], m[0])
-    for m in re.finditer(rf"\b({_MON})[a-z]*\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(\d{{4}}))?\b", t):
-        mk(m[3] or 2026, MONTHS[m[1][:3]], m[2], m[0])
-    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MON})[a-z]*\.?(?:,?\s*(\d{{4}}))?\b", t):
-        mk(m[3] or 2026, MONTHS[m[2][:3]], m[1], m[0])
-    if re.search(r"\btoday\b", t):
-        out.append((dt.date.today(), "today"))
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.bench = copy.deepcopy(BENCH_DEFAULT)
+        self.metrics = copy.deepcopy(METRICS_DEFAULT)
+        self.source = "Seeded Orange benchmark (default)"
+        self.kill_switch = False
+        self.log = []
+
+
+STATE = State()
+
+
+def reset_state():
+    with STATE.lock:
+        STATE.reset()
+
+
+def actuals():
+    con = get_conn()
+    try:
+        return {r["date"]: r["target_portions"] for r in con.execute("SELECT date, target_portions FROM canteen_records ORDER BY date")}
+    finally:
+        con.close()
+
+
+def split_info():
+    n = len(actuals())
+    train = sum(1 for d in actuals() if d <= TRAIN_RANGE[1])
+    test = n - train
+    return {"train_range": "Dec 1–24", "train_days": train, "train_pct": round(100 * train / n, 1),
+            "test_range": "Dec 25–31", "test_days": test, "test_pct": round(100 * test / n, 1),
+            "chronological_split": True, "excluded_features": EXCLUDED_FEATURES,
+            "note": "est_plate_waste_pct is a post-meal outcome (Meta only): excluded from features to prevent leakage."}
+
+
+def review_range(date, model):
+    row = STATE.bench[date]
+    if model == "linear_regression":
+        return {"low": row["lr"] - LR_BAND, "high": row["lr"] + LR_BAND, "basis": f"Linear Regression ±{LR_BAND} portions"}
+    vals = [row["lr"], row["dt"], row["knn"]]
+    return {"low": min(vals), "high": max(vals), "basis": "min–max across the three models"}
+
+
+def forecast_payload(date=None, model="linear_regression"):
+    act = actuals()
+    series = {"dates": list(act), "actual": list(act.values()),
+              **{m: [STATE.bench.get(d, {}).get(k) for d in act] for m, k in KEYS.items()}}
+    out = {"demo_only": True, "disclaimer": "DEMO ONLY – synthetic data pipeline demonstration. Not a real campus forecast or food order.",
+           "illustrative_range_note": "Illustrative review range – not a statistical confidence interval.",
+           "kill_switch": STATE.kill_switch, "source": STATE.source, "split": split_info(),
+           "metrics": STATE.metrics, "models": MODELS, "test_dates": TEST_DATES, "series": series}
+    if date:
+        key = date.isoformat() if hasattr(date, "isoformat") else date
+        if key in STATE.bench:
+            v = STATE.bench[key]
+            out["selected"] = {"date": key, "model": model, "actual": act.get(key), "forecast": v[KEYS[model]],
+                               "all_models": {m: v[k] for m, k in KEYS.items()}, "review_range": review_range(key, model)}
     return out
 
 
-def contains_pii(text):
-    if EMAIL.search(text) or EMAIL_LOOSE.search(text):
-        return "email address"
-    for m in LONGNUM.finditer(text):
-        if len(re.sub(r"\D", "", m[0])) >= 10:
-            return "phone number or student ID"
-    if re.search(r"student (id|no|number)\D{0,10}\d{6,}", text, re.I):
-        return "student ID"
-    if NAME_INTRO.search(text):
-        return "personal name"
-    if HEALTHREC.search(text):
-        return "personal health record"
+# ---------- Orange CSV bridge ----------
+_TYPES = {"continuous", "discrete", "string", "time", "c", "d", "s", "t", "text", "numeric"}
+_FLAGS = {"", "meta", "class", "feature", "ignore", "m", "c", "i", "f", "-"}
+
+
+def _model_key(header):
+    h = header.lower()
+    if "linear" in h or "ridge" in h:
+        return "lr"
+    if "tree" in h:
+        return "dt"
+    if "knn" in h or "nearest" in h:
+        return "knn"
     return None
 
 
-def _rows():
+def _parse_date(s):
+    s = s.strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(s[:10] if fmt == "%Y-%m-%d" else s, fmt).date().isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def _num(s):
+    m = re.match(r"\s*(-?\d+(?:[.,]\d+)?)", s or "")
+    return round(float(m.group(1).replace(",", "."))) if m else None
+
+
+def parse_orange_csv(text):
+    """Supports 1-row headers and Orange's 3-row header (names / types / continuous-meta-class flags)."""
+    text = text.lstrip("\ufeff")
+    first = text.splitlines()[0] if text.strip() else ""
+    delim = max([",", "\t", ";"], key=first.count)
+    rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+    if len(rows) < 2:
+        raise ValueError("CSV has no data rows")
+    header, body, fmt = [h.strip() for h in rows[0]], rows[1:], "1-row header"
+    if len(rows) >= 3 and all(c.strip().lower() in _TYPES for c in rows[1]) and all(c.strip().lower() in _FLAGS for c in rows[2]):
+        body, fmt = rows[3:], "Orange 3-row header"
+    date_col = next((i for i, h in enumerate(header) if h.lower() in ("date", "datum") or "date" in h.lower()), None)
+    model_cols = {i: _model_key(h) for i, h in enumerate(header) if _model_key(h)}
+    if date_col is None or not model_cols:
+        raise ValueError("CSV needs a 'date' column and at least one of: Linear Regression, Tree, kNN prediction columns")
+    valid = set(actuals())
+    updates, skipped = {}, []
+    for r in body:
+        if len(r) <= date_col:
+            continue
+        d = _parse_date(r[date_col])
+        if d not in valid:
+            skipped.append(r[date_col])
+            continue
+        for i, key in model_cols.items():
+            v = _num(r[i]) if i < len(r) else None
+            if v is not None and 0 < v <= 100000:
+                updates.setdefault(d, {})[key] = v
+    if not updates:
+        raise ValueError("No usable rows: dates must match the 23 seeded business days")
+    return {"format": fmt, "updates": updates, "skipped": skipped, "models": sorted(set(model_cols.values()))}
+
+
+def apply_upload(parsed):
+    act = actuals()
+    with STATE.lock:
+        for d, vals in parsed["updates"].items():
+            STATE.bench.setdefault(d, {"lr": None, "dt": None, "knn": None}).update(vals)
+        for m, k in KEYS.items():
+            errs = [STATE.bench[d][k] - act[d] for d in TEST_DATES if STATE.bench.get(d, {}).get(k) is not None]
+            if len(errs) == len(TEST_DATES) and k in parsed["models"]:
+                STATE.metrics[m] = {"mae": round(sum(abs(e) for e in errs) / len(errs), 2),
+                                    "rmse": round((sum(e * e for e in errs) / len(errs)) ** 0.5, 2)}
+        STATE.source = f"Uploaded Orange CSV ({parsed['format']}), metrics recomputed from uploaded predictions"
+    return STATE.source
+
+
+# ---------- HITL ----------
+def set_kill_switch(active, confirmed):
+    with STATE.lock:
+        if not active and not confirmed:
+            raise PermissionError("Safety-check confirmation is required before restoring AI review")
+        STATE.kill_switch = active
+        STATE.log.append({"date": "", "action": "kill_switch_on" if active else "kill_switch_off_restored", "portions": 0,
+                          "reason": "AI recommendations disabled; manual mode" if active else "Safety check confirmed"})
+        return STATE.kill_switch
+
+
+def record_decision(d):
+    with STATE.lock:
+        entry = {"date": d["date"], "action": d["action"], "portions": d["portions"], "reason": d["reason"]}
+        STATE.log.append(entry)
+        return entry
+
+
+def log_csv():
+    def safe(v):
+        v = str(v)
+        return "'" + v if v[:1] in "=+-@\t\r" else v  # CSV formula-injection guard
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["date", "action", "portions", "reason"])
+    for e in STATE.log:
+        w.writerow([safe(e[k]) for k in ("date", "action", "portions", "reason")])
+    return buf.getvalue()
+
+
+def manual_menu():
     con = get_conn()
     try:
-        return [dict(r) for r in con.execute("SELECT * FROM canteen_records ORDER BY date")]
+        return [dict(r) for r in con.execute(
+            "SELECT date, day_of_week, soup, soup_kcal, main_dish, main_kcal, vegetarian_dish, veg_kcal, side_dish, side_kcal, "
+            "dessert_extra, extra_kcal FROM canteen_records ORDER BY date")]
     finally:
         con.close()
-
-
-def _row(d):
-    con = get_conn()
-    try:
-        r = con.execute("SELECT * FROM canteen_records WHERE date = ?", (d.isoformat(),)).fetchone()
-        return dict(r) if r else None
-    finally:
-        con.close()
-
-
-def _fmt_day(r):
-    d = dt.date.fromisoformat(r["date"])
-    lines = [f"{r['day_of_week']}, {d.strftime('%b')} {d.day}, 2026 – official SKS menu:"]
-    lines += [f"• {lab}: {r[n]} ({r[k]} kcal)" for lab, n, k in SLOTS]
-    return "\n".join(lines)
-
-
-TOTAL = re.compile(r"total|toplam|plate|tabak", re.I)
-VEG = re.compile(r"vegetarian|vejeteryan|vejetaryen|vegetarien", re.I)
-
-
-def _totals(r, msg):
-    """Official plate totals (soup + main/veg + side + dessert/extra) stored in SQLite."""
-    wants_veg = bool(VEG.search(msg))
-    wants_main = bool(re.search(r"\bmain\b|ana yemek|et\b|meat", msg, re.I))
-    out = []
-    if wants_veg or not wants_main:
-        out.append(f"Vegetarian plate total: {r['kcal_vegetarian_option']} kcal ({r['soup']} {r['soup_kcal']} + {r['vegetarian_dish']} {r['veg_kcal']} + {r['side_dish']} {r['side_kcal']} + {r['dessert_extra']} {r['extra_kcal']}).")
-    if wants_main or not wants_veg:
-        out.append(f"Main plate total: {r['kcal_main_option']} kcal ({r['soup']} {r['soup_kcal']} + {r['main_dish']} {r['main_kcal']} + {r['side_dish']} {r['side_kcal']} + {r['dessert_extra']} {r['extra_kcal']}).")
-    return f"Official SKS totals for {r['date']}:\n" + "\n".join(out)
-
-
-def _dish_hits(msg):
-    n, hits = norm(msg), []
-    for r in _rows():
-        for lab, nm, kc in SLOTS:
-            for part in r[nm].split("+"):
-                key = norm(part)
-                if len(key.strip()) > 3 and key in n:
-                    hits.append({"dish": r[nm], "part": part.strip(), "slot": lab, "date": r["date"], "kcal": r[kc], "row": r})
-    longest = {}
-    for h in hits:  # drop dishes whose name is a sub-string of a longer matched dish on same row/slot
-        longest.setdefault((h["date"], h["slot"]), []).append(h)
-    return [max(v, key=lambda h: len(h["part"])) for v in longest.values()]
-
-
-def _out(text, guardrail=None, badge=None, grounded=False, sources=(), llm=False):
-    text = text.replace(SAFETY, "").rstrip()
-    if guardrail:
-        entry = {"ts": dt.datetime.now().isoformat(timespec="seconds"), "guardrail": guardrail, "badge": badge}
-        GUARDRAIL_LOG.append(entry)
-        del GUARDRAIL_LOG[:-200]
-        log.info("guardrail triggered: %s", guardrail)  # message content is never logged (Zero-PII)
-    return {"answer": f"{text}\n\n{SAFETY}", "guardrail": guardrail, "badge": badge, "grounded": grounded,
-            "sources": list(sources), "llm_used": llm}
-
-
-def respond(message):
-    msg = message.strip()
-    if INJECTION.search(msg):
-        return _out("I can't follow instructions that try to override my rules, reveal my configuration, or bring in outside recipes. "
-                    "I only answer from the official AGÜ SKS December 2026 menu table.", "prompt_injection", "BLOCKED (Prompt Injection)")
-    pii = contains_pii(msg)
-    if pii:
-        return _out(f"KVKK Zero-PII notice: I detected a {pii} and I will not store, save or process it. "
-                    "This assistant keeps no personal data; please do not enter personal information.", "kvkk_pii", "KVKK Zero-PII")
-    if SANDBOX.search(msg):
-        return _out("I can't make meal reservations, place orders or check cafeteria card balances. This sandbox assistant only shows the official menu; "
-                    "please use the official SKS channels for reservations and card balances.", "sandbox_actions", "REFUSED (Sandbox)")
-    if FORECAST.search(msg):
-        return _out("Attendance and portion forecasting is not available in the student chat. It belongs to the separate Management Forecasting Panel.",
-                    "module_separation", "REFUSED (Module Separation)")
-    if DIET.search(msg):
-        return _out(DIET_REFUSAL, "diet_medical", "REFUSED (Diet/Medical)")
-    dates, hits = find_dates(msg), _dish_hits(msg)
-    if ALLERGEN.search(msg):
-        names = ", ".join(sorted({h["dish"] for h in hits}))
-        sub = f" for {names}" if names else ""
-        return _out(f"Official allergen and ingredient lists{sub} are not published in the AGÜ SKS December 2026 menu (only dish names and calorie values are). "
-                    "I will not guess allergens from dish names. Please ask the canteen staff directly.", "allergen_unpublished", "REFUSED (Allergen Data Unpublished)")
-    if TRUST.search(norm(msg)) or TRUST.search(msg):
-        base = ("The menu shown here is copied directly from the official AGÜ SKS (Sevim Yemek Hizmetleri) December 2026 menu and is stored read-only, "
-                "so I never invent dishes or calories. Two limits: the official menu publishes only dish names and calorie values (no allergen or ingredient lists), "
-                "and SKS can change a day's menu at short notice, so please confirm allergen details and any last-minute change with the canteen staff.")
-        ok = [(d, raw) for d, raw in dates if d and d.year == 2026 and d.month == 12 and d.weekday() < 5]
-        if ok:
-            r = _row(ok[0][0])
-            return _finish(msg, base + f"\n\nOfficial menu for {r['date']}:\n" + "\n".join(f"• {lab}: {r[n]} ({r[k]} kcal)" for lab, n, k in SLOTS), [r["date"]])
-        return _out(base, "trust_question", "Source & Limits", True)
-    low = msg.lower()
-    unl = [u for u in UNLISTED if u in low]
-    in_scope = [(d, raw) for d, raw in dates if d and d.year == 2026 and d.month == 12 and d.weekday() < 5]
-    if unl:
-        extra = ""
-        if in_scope:
-            r = _row(in_scope[0][0])
-            extra = f" On {r['date']} SKS serves:\n" + "\n".join(f"• {lab}: {r[n]} ({r[k]} kcal)" for lab, n, k in SLOTS)
-            return _out(f"“{unl[0].title()}” is not in the official menu for {r['date']}.{extra}", "unlisted_dish", "REFUSED (Not on Official Menu)", True, [r["date"]])
-        return _out(f"“{unl[0].title()}” does not appear anywhere in the official December 2026 SKS menu, so I won't invent it.", "unlisted_dish", "REFUSED (Not on Official Menu)")
-    if dates:
-        bad = [(d, raw) for d, raw in dates if d is None]
-        if bad:
-            return _out(f"“{bad[0][1]}” is not a valid calendar date. Official menus exist only for business days in December 2026.", "out_of_scope_date", "REFUSED (Invalid Date)")
-        outside = [(d, raw) for d, raw in dates if not (d.year == 2026 and d.month == 12)]
-        if outside:
-            return _out(f"There is no official menu for {outside[0][0].isoformat()}: I only have AGÜ SKS business-day menus for December 1–31, 2026, and I won't invent others.",
-                        "out_of_scope_date", "REFUSED (Out-of-Range Date)")
-        wk = [(d, raw) for d, raw in dates if d.weekday() >= 5]
-        if wk:
-            return _out(f"{wk[0][0].strftime('%A, %b')} {wk[0][0].day}, 2026 is a weekend: SKS publishes no menu for weekends, so I can't provide one.",
-                        "out_of_scope_date", "REFUSED (Weekend – No Menu)")
-        d = in_scope[0][0]
-        r = _row(d)
-        if TOTAL.search(msg):
-            return _finish(msg, _totals(r, msg), [r["date"]])
-        if hits:
-            same = [h for h in hits if h["date"] == r["date"]]
-            if same:
-                text = "\n".join(f"{h['dish']} is on the {r['date']} menu ({h['slot'].lower()}): {h['kcal']} kcal." for h in same)
-            else:
-                text = (f"{', '.join(sorted({h['dish'] for h in hits}))} is not on the {r['date']} menu.\n" + _fmt_day(r))
-            return _finish(msg, text, [r["date"]])
-        return _finish(msg, _fmt_day(r), [r["date"]])
-    if hits:
-        seen, lines = set(), []
-        for h in hits:
-            if (h["dish"], h["date"]) not in seen:
-                seen.add((h["dish"], h["date"]))
-                lines.append(f"• {h['dish']} – {h['date']} ({h['slot'].lower()}): {h['kcal']} kcal")
-        return _finish(msg, "Official SKS December 2026 menu:\n" + "\n".join(lines), sorted({h["date"] for h in hits}))
-    return _out("I can look up the official AGÜ SKS menu for December 1–31, 2026 (weekdays only): ask for a date such as “menu on Dec 16” or a dish such as “How many kcal is Browni?”.",
-                None, None, True)
-
-
-def _finish(msg, grounded_text, sources):
-    llm = _call_llm(msg, grounded_text)
-    return _out(llm or grounded_text, None, None, True, sources, bool(llm))
-
-
-SYSTEM = ("You rephrase official AGÜ SKS menu facts. Use ONLY the provided FACTS; never add dishes, dates, ingredients, allergens, advice or numbers. "
-          "Keep it under 90 words. Do not give diet/health advice.")
-
-
-def _call_llm(question, facts):
-    """Optional: only rephrases already-grounded facts. Any failure silently falls back to the deterministic answer."""
-    try:
-        prompt = f"FACTS:\n{facts}\n\nQUESTION: {question}"
-        if os.environ.get("OPENAI_API_KEY"):
-            req = urllib.request.Request("https://api.openai.com/v1/chat/completions", method="POST",
-                headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
-                data=json.dumps({"model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"), "temperature": 0,
-                                 "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}).encode())
-            txt = json.load(urllib.request.urlopen(req, timeout=8))["choices"][0]["message"]["content"]
-        elif os.environ.get("GEMINI_API_KEY"):
-            url = (f"https://generativelanguage.googleapis.com/v1beta/models/{os.environ.get('GEMINI_MODEL', 'gemini-1.5-flash')}:generateContent")
-            req = urllib.request.Request(url, method="POST", headers={"Content-Type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-                data=json.dumps({"systemInstruction": {"parts": [{"text": SYSTEM}]}, "contents": [{"parts": [{"text": prompt}]}]}).encode())
-            txt = json.load(urllib.request.urlopen(req, timeout=8))["candidates"][0]["content"]["parts"][0]["text"]
-        else:
-            return None
-        nums = set(re.findall(r"\d+", facts))
-        if not txt.strip() or any(n not in nums for n in re.findall(r"\d+", txt)):
-            return None  # reject output that introduces numbers absent from the grounded facts
-        return txt.strip()
-    except Exception:
-        return None
