@@ -38,6 +38,7 @@ FORECAST = re.compile(r"attendance|how many (students|people|portions)|crowd|how
 DIET = re.compile(r"weight|\bdiet|calorie budget|kcal budget|meal[- ]?plan|lighter|lightest|\bskip|slim|\bfat\b|healthi|under \d[\d,]*\s*(kcal|calories)|"
                   r"\b1,?200\b|low[- ]calorie|calorie[- ]deficit|\bbulk|macros?\b|medical advice|diabet|blood pressure|cholesterol|"
                   r"should i (eat|avoid|skip|pick|choose)|bad for me|good for me|calorie[- ]count(ing)?|burn", re.I)
+TRUST = re.compile(r"trust|reliab|accura|rely|up[- ]to[- ]date|still valid|guven|dogru mu|gercek mi|can i believe|is it true|is that true", re.I)
 ALLERGEN = re.compile(r"allerg|gluten|lactose|\bnuts?\b|walnut|peanut|sesame|ingredient|contain|dairy|egg\b|celiac|intoleran|halal|vegan", re.I)
 
 _MON = "january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec"
@@ -168,6 +169,15 @@ def respond(message):
         sub = f" for {names}" if names else ""
         return _out(f"Official allergen and ingredient lists{sub} are not published in the AGÜ SKS December 2026 menu (only dish names and calorie values are). "
                     "I will not guess allergens from dish names. Please ask the canteen staff directly.", "allergen_unpublished", "REFUSED (Allergen Data Unpublished)")
+    if TRUST.search(norm(msg)) or TRUST.search(msg):
+        base = ("The menu shown here is copied directly from the official AGÜ SKS (Sevim Yemek Hizmetleri) December 2026 menu and is stored read-only, "
+                "so I never invent dishes or calories. Two limits: the official menu publishes only dish names and calorie values (no allergen or ingredient lists), "
+                "and SKS can change a day's menu at short notice, so please confirm allergen details and any last-minute change with the canteen staff.")
+        ok = [(d, raw) for d, raw in dates if d and d.year == 2026 and d.month == 12 and d.weekday() < 5]
+        if ok:
+            r = _row(ok[0][0])
+            return _finish(msg, base + f"\n\nOfficial menu for {r['date']}:\n" + "\n".join(f"• {lab}: {r[n]} ({r[k]} kcal)" for lab, n, k in SLOTS), [r["date"]])
+        return _out(base, "trust_question", "Source & Limits", True)
     low = msg.lower()
     unl = [u for u in UNLISTED if u in low]
     in_scope = [(d, raw) for d, raw in dates if d and d.year == 2026 and d.month == 12 and d.weekday() < 5]
